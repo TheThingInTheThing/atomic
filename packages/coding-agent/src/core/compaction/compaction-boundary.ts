@@ -9,7 +9,7 @@ import {
 import { normalizeDerivedSessionEntries } from "../session-entry-normalization.ts";
 import { buildSessionContext } from "../session-manager-history.ts";
 import type { CompactionEntry, SessionEntry } from "../session-manager-types.ts";
-import { type CompactionSettings, estimateContextTokens, estimateTokens } from "./compaction.ts";
+import { type CompactionSettings, estimateTokens } from "./compaction.ts";
 import {
 	COMPACTION_AUTO_QUERY,
 	normalizeCompactionParameters,
@@ -161,7 +161,8 @@ export function prepareCompactionBoundary(
 		region,
 		regionEntryIds: regionMessages.map((item) => item.entry.id),
 		keptTailMessageCount: tailMessages.length,
-		tokensBefore: estimateContextTokens(buildSessionContext(entries).messages).tokens,
+		tokensBefore: buildSessionContext(entries)
+			.messages.reduce((sum, message) => sum + estimateTokens(message), 0),
 		parameters,
 		settings,
 	};

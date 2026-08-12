@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model, SimpleStreamOptions } from "@earendil-works/pi-ai/compat";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_COMPACTION_SETTINGS, estimateContextTokens } from "../src/core/compaction/compaction.js";
+import { DEFAULT_COMPACTION_SETTINGS, estimateTokens } from "../src/core/compaction/compaction.js";
 import { getKeptTailTokenEstimate, prepareCompactionBoundary } from "../src/core/compaction/compaction-boundary.js";
 import { runVerbatimCompaction, targetKeepLines } from "../src/core/compaction/compaction-runner.js";
 import type { VerbatimCompactionPreparation } from "../src/core/compaction/compaction-types.js";
@@ -207,7 +207,12 @@ describe("compaction boundary preparation", () => {
 			entry("m6", user("final protected turn", 6), "m5"),
 		];
 		const result = prepareCompactionBoundary(entries, DEFAULT_COMPACTION_SETTINGS, { preserve_recent: 0 });
-		expect(result?.tokensBefore).toBe(estimateContextTokens(buildSessionContext(entries).messages).tokens);
+		// tokensBefore is the heuristic per-message token sum over the same message set
+		// as the kept tail — same estimator family on both sides of the percentReduction
+		// subtraction (see issue #2052).
+		expect(result?.tokensBefore).toBe(
+			buildSessionContext(entries).messages.reduce((sum, message) => sum + estimateTokens(message), 0),
+		);
 		expect(result && getKeptTailTokenEstimate(result)).toBe(0);
 		expect(result?.firstKeptEntryId).toBeNull();
 	});
