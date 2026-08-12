@@ -387,6 +387,7 @@ A natural-language request for a worktree does not configure runner isolation. I
 // .atomic/workflows/issue-to-pr.ts
 import { workflow } from "@bastani/workflows";
 import { Type, type Static } from "typebox";
+import { spawnSync } from "node:child_process";
 
 const reviewDecision = Type.Object(
   {
@@ -397,7 +398,7 @@ const reviewDecision = Type.Object(
 );
 
 function runCommand(argv: readonly string[], cwd: string): string {
-  const result = Bun.spawnSync([...argv], { cwd, stdout: "pipe", stderr: "pipe" });
+  const result = spawnSync([...argv], { cwd, stdout: "pipe", stderr: "pipe" });
   const stdout = result.stdout.toString().trim();
   const stderr = result.stderr.toString().trim();
   if (result.exitCode !== 0) {
@@ -430,7 +431,7 @@ export default workflow({
     const baseRef = ctx.inputs.base_ref;
 
     await ctx.tool("select-feature-branch", { branch, base_ref: baseRef }, async () => {
-      const probe = Bun.spawnSync(
+      const probe = spawnSync(
         ["git", "show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
         { cwd, stdout: "pipe", stderr: "pipe" },
       );
@@ -4679,12 +4680,13 @@ The calls below are deliberately unrolled. Repeat the downstream shape for the p
 
 ```ts
 import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
 import { Type } from "typebox";
 import { workflow } from "@bastani/workflows";
 import { goal } from "@bastani/workflows/builtin";
 
 function runCommand(argv: readonly string[], cwd: string): string {
-  const result = Bun.spawnSync([...argv], { cwd, stdout: "pipe", stderr: "pipe" });
+  const result = spawnSync([...argv], { cwd, stdout: "pipe", stderr: "pipe" });
   const stdout = result.stdout.toString().trim();
   const stderr = result.stderr.toString().trim();
   if (result.exitCode !== 0) {
@@ -4719,7 +4721,7 @@ export default workflow({
         toolName,
         { branch, base_branch: baseBranch, git_worktree_dir: gitWorktreeDir },
         async () => {
-          const current = Bun.spawnSync(
+          const current = spawnSync(
             ["git", "-C", worktreePath, "branch", "--show-current"],
             { cwd: repoRoot, stdout: "pipe", stderr: "pipe" },
           );
@@ -4731,7 +4733,7 @@ export default workflow({
             return { branch, worktree: worktreePath };
           }
 
-          const branchProbe = Bun.spawnSync(
+          const branchProbe = spawnSync(
             ["git", "show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
             { cwd: repoRoot, stdout: "pipe", stderr: "pipe" },
           );

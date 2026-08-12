@@ -8,6 +8,14 @@ This page gets you from install to a useful first Atomic session. Atomic is the 
 - **A package manager** — use npm (included with Node), pnpm, Yarn, or Bun. Use Bun 1.3.14+ for Bun installs or workflow-authoring examples.
 - **Model-provider access** — Use `/login` after startup. Supports provider subscriptions and APIs.
 
+> **Shared workflow examples and the host split.** Atomic runs in two supported hosts:
+> an npm-installed package running under **Node.js**, or a standalone binary running
+> under **Bun**. Authored workflows execute inside the active host. Installing Bun
+> does *not* make `Bun.*` globals available to an npm-installed Node Atomic, so
+> published workflow examples use APIs supported by **both** hosts (for example
+> `spawnSync` from `node:child_process` rather than `Bun.spawnSync`). Any
+> intentionally host-specific example in the docs is marked as such.
+
 ## Install
 
 Install the published package globally with npm, pnpm, or Bun:
