@@ -49,15 +49,51 @@ const defaultConfigurator: DbosConfigurator = async () => {
 	return await configureDbosDurableBackend(systemDatabaseUrl === undefined ? undefined : { systemDatabaseUrl });
 };
 
-let configureDurability: DbosConfigurator = defaultConfigurator;
-let provisionLocalDbos: LocalDbosProvisioner = provisionResolvedLocalDbos;
+// ---------------------------------------------------------------------------
+// Process-global lifecycle state
+// ---------------------------------------------------------------------------
+//
+// The DBOS executor and its registered fixed operations are process-global: the SDK's
+// operation registry lives on the shared `@dbos-inc/dbos-sdk` module and survives
+// across process-preserving host-session replacement (`/new`, `/resume`, `/fork`,
+// `/reload` — see #1957/#1958). The workflows extension entry is bundled and
+// re-evaluated on those boundaries, so any module-local lifecycle state here would be
+// reset and `configureDbosOnce()` would register the fixed `atomicWorkflowHandle` /
+// `atomicWorkflowCheckpoint` operations a second time. DBOS rejects the duplicate
+// registration, and the factory degrades the whole session to a non-durable
+// in-memory backend (issue #2022).
+//
+// Keeping the lifecycle state in a `globalThis` slot keyed by a well-known
+// `Symbol.for(...)` token makes replacement evaluations reuse the original configured
+// durability, registered workflow wrappers, and launch/shutdown promises instead of
+// re-registering fixed operation names. Actual process exit still flushes and shuts
+// the executor down exactly once.
+const DBOS_LIFECYCLE_SLOT = Symbol.for("bastani.atomic.workflows.durable.dbos-lifecycle");
 
-let state: DbosLifecycleState = "uninitialized";
-let configured: Promise<ConfiguredDbosDurability> | undefined;
-let active: ConfiguredDbosDurability | undefined;
-let launchPromise: Promise<void> | undefined;
-let shutdownPromise: Promise<void> | undefined;
-let failure: DbosDurabilityError | undefined;
+interface DbosLifecycleStore {
+	configureDurability: DbosConfigurator;
+	provisionLocalDbos: LocalDbosProvisioner;
+	state: DbosLifecycleState;
+	configured?: Promise<ConfiguredDbosDurability>;
+	active?: ConfiguredDbosDurability;
+	launchPromise?: Promise<void>;
+	shutdownPromise?: Promise<void>;
+	failure?: DbosDurabilityError;
+}
+
+function dbosLifecycleStore(): DbosLifecycleStore {
+	const holder = globalThis as unknown as { [DBOS_LIFECYCLE_SLOT]?: DbosLifecycleStore };
+	let store = holder[DBOS_LIFECYCLE_SLOT];
+	if (store === undefined) {
+		store = {
+			configureDurability: defaultConfigurator,
+			provisionLocalDbos: provisionResolvedLocalDbos,
+			state: "uninitialized",
+		};
+		holder[DBOS_LIFECYCLE_SLOT] = store;
+	}
+	return store;
+}
 
 function durabilityFailure(action: string, error: unknown): DbosDurabilityError {
 	const detail = error instanceof Error ? error.message : String(error);
@@ -68,89 +104,95 @@ function durabilityFailure(action: string, error: unknown): DbosDurabilityError 
 }
 
 export async function configureDbosOnce(): Promise<ConfiguredDbosDurability> {
-	if (failure !== undefined) throw failure;
-	configured ??= configureDurability()
+	const store = dbosLifecycleStore();
+	if (store.failure !== undefined) throw store.failure;
+	store.configured ??= store
+		.configureDurability()
 		.then((value) => {
-			active = value;
-			state = "configured";
+			store.active = value;
+			store.state = "configured";
 			return value;
 		})
 		.catch((error: unknown) => {
-			failure = durabilityFailure("configuration", error);
-			state = "failed";
-			throw failure;
+			store.failure = durabilityFailure("configuration", error);
+			store.state = "failed";
+			throw store.failure;
 		});
-	return await configured;
+	return await store.configured;
 }
 
 export async function launchDbosOnce(): Promise<void> {
-	if (failure !== undefined) throw failure;
+	const store = dbosLifecycleStore();
+	if (store.failure !== undefined) throw store.failure;
 	// The executor is process-scoped and stops exactly once, at process exit.
 	// Post-shutdown launches must fail loudly instead of returning a backend
 	// whose SDK launched marker has been cleared.
-	if (state === "shutting_down" || state === "shut_down") throw new DbosShutdownError();
+	if (store.state === "shutting_down" || store.state === "shut_down") throw new DbosShutdownError();
 	const durability = await configureDbosOnce();
-	launchPromise ??= (async () => {
-		state = "launching";
+	store.launchPromise ??= (async () => {
+		store.state = "launching";
 		try {
 			await durability.launch();
-			state = "ready";
+			store.state = "ready";
 		} catch (error) {
 			if (shouldProvisionLocalDbos(error)) {
 				try {
 					// DBOS creates an executor before testing connectivity. Tear down the
 					// failed executor so retry does not leak a pool or hang shutdown.
 					await durability.shutdown();
-					await provisionLocalDbos();
+					await store.provisionLocalDbos();
 					await durability.launch();
-					state = "ready";
+					store.state = "ready";
 					return;
 				} catch (provisionError) {
-					failure = durabilityFailure("local Postgres startup", provisionError);
+					store.failure = durabilityFailure("local Postgres startup", provisionError);
 				}
 			} else {
-				failure = durabilityFailure("launch", error);
+				store.failure = durabilityFailure("launch", error);
 			}
-			state = "failed";
-			throw failure;
+			store.state = "failed";
+			throw store.failure;
 		}
 	})();
-	await launchPromise;
+	await store.launchPromise;
 }
 
 export async function getReadyDbosBackend(): Promise<DbosDurableBackend> {
 	await launchDbosOnce();
-	if (state !== "ready" || active === undefined) throw failure ?? new DbosNotReadyError();
-	return active.backend;
+	const store = dbosLifecycleStore();
+	if (store.state !== "ready" || store.active === undefined) throw store.failure ?? new DbosNotReadyError();
+	return store.active.backend;
 }
 
 export function getReadyDbosBackendSync(): DbosDurableBackend | undefined {
-	return state === "ready" ? active?.backend : undefined;
+	const store = dbosLifecycleStore();
+	return store.state === "ready" ? store.active?.backend : undefined;
 }
 
 export async function shutdownDbos(): Promise<void> {
-	if (shutdownPromise !== undefined) return await shutdownPromise;
-	const configuredPromise = configured;
+	const store = dbosLifecycleStore();
+	if (store.shutdownPromise !== undefined) return await store.shutdownPromise;
+	const configuredPromise = store.configured;
 	if (configuredPromise === undefined) return;
-	shutdownPromise = (async () => {
+	store.shutdownPromise = (async () => {
 		// A backend that never reached "ready" has nothing to flush or stop.
 		// `configured`/`launchPromise` memoize rejections, so re-awaiting them
 		// unguarded would rethrow the original provisioning failure out of every
 		// session dispose — crashing otherwise-successful runs at process exit.
 		const durability = await configuredPromise.catch(() => undefined);
 		if (durability === undefined) return;
-		if (launchPromise !== undefined) await launchPromise.catch(() => undefined);
-		if (state !== "ready") return;
-		state = "shutting_down";
+		if (store.launchPromise !== undefined) await store.launchPromise.catch(() => undefined);
+		if (store.state !== "ready") return;
+		store.state = "shutting_down";
 		await durability.backend.flush();
 		await durability.shutdown();
-		state = "shut_down";
+		store.state = "shut_down";
 	})().catch((error: unknown) => {
-		failure = durabilityFailure("shutdown", error);
-		state = "failed";
-		throw failure;
+		store.failure = durabilityFailure("shutdown", error);
+		store.state = "failed";
+		throw store.failure;
 	});
-	await shutdownPromise;
+	await store.shutdownPromise;
 }
 
 /**
@@ -159,12 +201,13 @@ export async function shutdownDbos(): Promise<void> {
  * `/fork`, `/reload`) where the DBOS executor must stay launched.
  */
 export async function flushDbos(): Promise<void> {
-	if (state !== "ready" || active === undefined) return;
-	await active.backend.flush();
+	const store = dbosLifecycleStore();
+	if (store.state !== "ready" || store.active === undefined) return;
+	await store.active.backend.flush();
 }
 
 export function dbosLifecycleState(): DbosLifecycleState {
-	return state;
+	return dbosLifecycleStore().state;
 }
 
 /** Reset the process singleton with an explicit configurator for unit tests. */
@@ -172,12 +215,13 @@ export function resetDbosLifecycleForTests(
 	configurator: DbosConfigurator = defaultConfigurator,
 	provisioner: LocalDbosProvisioner = provisionResolvedLocalDbos,
 ): void {
-	state = "uninitialized";
-	configured = undefined;
-	active = undefined;
-	launchPromise = undefined;
-	shutdownPromise = undefined;
-	failure = undefined;
-	configureDurability = configurator;
-	provisionLocalDbos = provisioner;
+	const store = dbosLifecycleStore();
+	store.state = "uninitialized";
+	store.configured = undefined;
+	store.active = undefined;
+	store.launchPromise = undefined;
+	store.shutdownPromise = undefined;
+	store.failure = undefined;
+	store.configureDurability = configurator;
+	store.provisionLocalDbos = provisioner;
 }
